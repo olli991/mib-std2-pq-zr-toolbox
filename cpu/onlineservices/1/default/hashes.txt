@@ -243,8 +243,8 @@ FileSize = "298"
 Checksum = "8ced343f9a289e03cef245e4d4ab31cfe4633b35"
 
 FileName = "/tsd/etc/persistence/esd/scripts/dump_aatokombi_sources.sh"
-FileSize = "4332"
-Checksum = "c7aafc685aece7ac6f632d486dee7082ae65ddf0"
+FileSize = "5942"
+Checksum = "a82b6f5ef87b4b4058f9bc81b0cb1b127f9e079a"
 
 FileName = "/tsd/etc/persistence/esd/scripts/dump_all.sh"
 FileSize = "2474"

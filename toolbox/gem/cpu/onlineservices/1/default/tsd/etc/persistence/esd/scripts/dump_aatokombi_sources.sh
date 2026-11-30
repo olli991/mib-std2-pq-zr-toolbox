@@ -12,12 +12,50 @@
 # MIBHMI.jxe is a real file on the unit (the JVM loads $IFSDIR/MIBHMI.jxe per runHMI.sh), so we
 # copy it DIRECTLY. If for some unit it isn't found, we fall
 # back to dumping the whole HMI image (tsd.mibstd2.hmi.ifs), which then needs dumpifs to unpack.
+#
+# Every copy is verified (size + cmp). A damaged copy - e.g. from a failing SD card that loses the
+# last block of a file - is deleted from the card and reported as "ERROR:", so a broken file can
+# never be mistaken for a good dump.
 
 . /tsd/etc/persistence/esd/scripts/util_checksd.sh
 . /tsd/etc/persistence/esd/scripts/util_info.sh
 
 OUT=$VOLUME/dump/$TRAIN/$SERIAL
 mkdir -p "$OUT/hmi" "$OUT/gal" "$OUT/dm"
+FAILED=0
+
+# File size in bytes (QNX has no stat/cksum/md5sum)
+dump_size() { ls -la "$1" 2>/dev/null | awk '{print $5}' 2>/dev/null; }
+
+# dump_copy SRC DST: copy, flush, then check that DST is an exact copy of SRC.
+# The check is the same as in the other toolbox scripts: sizes through ls (activate_*.sh) and
+# content through cmp (copy_skins.sh). On any mismatch DST is deleted (SRC is never touched).
+# Returns 0 if the copy is good, 1 if it was bad and has been deleted.
+dump_copy() {
+	typeset SRC="$1" DST="$2" S1 S2 CMPOUT RC BAD=
+	cp -f "$SRC" "$DST" 2>&1
+	sync
+	S1=$(dump_size "$SRC")
+	S2=$(dump_size "$DST")
+	if [ -z "$S1" ] || [ -z "$S2" ] || [ "$S1" != "$S2" ]; then
+		BAD="size ${S1:-?} -> ${S2:-none}"
+	else
+		CMPOUT=$(cmp "$SRC" "$DST" 2>&1)
+		RC=$?
+		if [ $RC -ne 0 ] || [ -n "$CMPOUT" ]; then
+			BAD="content differs"
+		fi
+	fi
+	if [ -n "$BAD" ]; then
+		echo "ERROR: ${SRC##*/} was copied damaged ($BAD); the copy is deleted from the card."
+		rm -f "$DST" 2>&1
+		sync
+		FAILED=$((FAILED + 1))
+		return 1
+	fi
+	return 0
+}
+
 echo "Dumping AAtoKombi build sources to: dump/$TRAIN/$SERIAL/"
 echo
 
@@ -27,11 +65,11 @@ HMI_IFS=/tsd/hmi/tsd.mibstd2.hmi.ifs
 echo "== HMI =="
 if [ -f "$JXE" ]; then
 	echo "  + MIBHMI.jxe (direct)"
-	cp -f "$JXE" "$OUT/hmi/MIBHMI.jxe" 2>&1
+	dump_copy "$JXE" "$OUT/hmi/MIBHMI.jxe"
 elif [ -f "$HMI_IFS" ]; then
 	echo "  ! MIBHMI.jxe not found; dumping the whole HMI image instead."
 	echo "    (you'll need dumpifs to extract MIBHMI.jxe from it)"
-	cp -f "$HMI_IFS" "$OUT/hmi/tsd.mibstd2.hmi.ifs" 2>&1
+	dump_copy "$HMI_IFS" "$OUT/hmi/tsd.mibstd2.hmi.ifs"
 else
 	echo "  ! neither $JXE nor $HMI_IFS found — wrong platform?"
 fi
@@ -43,10 +81,10 @@ GAL_BU=$GAL.aatokombi.bak
 echo "== stock libgal =="
 if [ -f "$GAL_BU" ]; then
 	echo "  source: $GAL_BU  (mod installed -> .bak is the stock copy)"
-	cp -f "$GAL_BU" "$OUT/gal/libext.google.gal.receiver.so" 2>&1
+	dump_copy "$GAL_BU" "$OUT/gal/libext.google.gal.receiver.so"
 elif [ -f "$GAL" ]; then
 	echo "  source: $GAL  (mod not installed -> live file is stock)"
-	cp -f "$GAL" "$OUT/gal/libext.google.gal.receiver.so" 2>&1
+	dump_copy "$GAL" "$OUT/gal/libext.google.gal.receiver.so"
 else
 	echo "  ! MISSING: $GAL"
 fi
@@ -59,9 +97,9 @@ DMBIN=
 LIBPATH=
 rm -f "$OUT/dm/PATHS.txt"
 if [ -f "$CPU" ]; then
-	cp -f "$CPU" "$OUT/dm/cpu.conf" 2>&1
+	dump_copy "$CPU" "$OUT/dm/cpu.conf"
 	# cpu.conf.stock is the copy from before the hook was installed
-	[ -f "$CPU_STOCK" ] && cp -f "$CPU_STOCK" "$OUT/dm/cpu.conf.stock" 2>&1
+	[ -f "$CPU_STOCK" ] && dump_copy "$CPU_STOCK" "$OUT/dm/cpu.conf.stock"
 	for x in $(sed -n '/^service iMX6.DispMg/,/^service /{s/^ *command  *\([^ ]*\).*/\1/p;}' $CPU); do
 		DMBIN=$x; break
 	done
@@ -73,7 +111,7 @@ else
 fi
 if [ -n "$DMBIN" ] && [ -f "$DMBIN" ]; then
 	echo "  + ${DMBIN##*/} ($DMBIN)"
-	cp -f "$DMBIN" "$OUT/dm/${DMBIN##*/}" 2>&1
+	dump_copy "$DMBIN" "$OUT/dm/${DMBIN##*/}"
 else
 	echo "  ! DisplayManager binary not found (service iMX6.DispMg in cpu.conf: '$DMBIN')"
 fi
@@ -87,22 +125,27 @@ for LIB in libOpenMAXAL.so.1 libtsd.common.so libmmrndclient.so.1; do
 	[ -n "$F" ] || F=$(find /lib /usr /tsd/lib /tsd/bin -name "$LIB" 2>/dev/null | head -1)
 	if [ -n "$F" ] && [ -f "$F" ]; then
 		echo "  + $LIB ($F)"
-		cp -f "$F" "$OUT/dm/$LIB" 2>&1
-		echo "$LIB $F" >> "$OUT/dm/PATHS.txt"
+		dump_copy "$F" "$OUT/dm/$LIB" && echo "$LIB $F" >> "$OUT/dm/PATHS.txt"
 	else
 		echo "  ! MISSING: $LIB"
 	fi
 done
 [ -n "$DMBIN" ] && echo "displaymanager $DMBIN" >> "$OUT/dm/PATHS.txt"
 
-# fingerprint so you can tell later which files a build was made from
-cksum "$OUT/gal/libext.google.gal.receiver.so" > "$OUT/STOCK_INFO.txt" 2>&1
-for f in "$OUT"/dm/*; do
+# fingerprint (file sizes; QNX has no cksum) so you can tell later which files a build was made from
+echo "# size  file" > "$OUT/STOCK_INFO.txt"
+for f in "$OUT/gal/libext.google.gal.receiver.so" "$OUT"/dm/*; do
 	case "$f" in *.txt|*/cpu.conf*) continue ;; esac
-	[ -f "$f" ] && cksum "$f" >> "$OUT/STOCK_INFO.txt" 2>&1
+	[ -f "$f" ] && echo "$(dump_size "$f") ${f#$OUT/}" >> "$OUT/STOCK_INFO.txt"
 done
 sync
 
 echo
-echo "Done."
+if [ $FAILED -gt 0 ]; then
+	echo "ERROR: $FAILED file(s) did not copy correctly and were deleted from the card."
+	echo "This dump is INCOMPLETE - do not use it. Run the dump again; if it keeps failing,"
+	echo "try another SD card or USB drive."
+	exit 1
+fi
+echo "Done. All copied files were verified."
 exit 0
